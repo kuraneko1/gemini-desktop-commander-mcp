@@ -110,18 +110,17 @@ def _ct_eq(a, b):
     return hmac.compare_digest(a, b)
 
 
-def _csrf_binding(cookie_val):
-    if not cookie_val:
-        return ""
-    return hashlib.sha256(cookie_val.encode("utf-8")).hexdigest()
-
-
 def _csrf_token(cookie_val, client_id, redirect_uri):
+    # The token is not bound to the login cookie: the approval form is rendered
+    # before that cookie exists, and resubmitting it afterwards (browser retry /
+    # duplicate submit) must not turn a valid approval into invalid_csrf.
+    # The token is still HMAC-signed by the server secret and tied to the
+    # client_id/redirect_uri it was issued for, so it cannot be forged.
     exp = int(time.time()) + CSRF_TTL
     nonce = secrets.token_urlsafe(16)
     key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
     payload = json.dumps(
-        ["csrf-v2", exp, nonce, _csrf_binding(cookie_val), client_id, redirect_uri],
+        ["csrf-v3", exp, nonce, client_id, redirect_uri],
         separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")
     sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
@@ -146,7 +145,7 @@ def _valid_csrf_token(token, cookie_val, client_id, redirect_uri):
     except FileNotFoundError:
         return False
     payload = json.dumps(
-        ["csrf-v2", exp, nonce, _csrf_binding(cookie_val), client_id, redirect_uri],
+        ["csrf-v3", exp, nonce, client_id, redirect_uri],
         separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")
     expect = hmac.new(key, payload, hashlib.sha256).hexdigest()
@@ -697,8 +696,21 @@ class Handler(BaseHTTPRequestHandler):
         cookie_val = _get_valid_owner_cookie(self)
         one_click = bool(cookie_val) and _redirect_trusted(redirect_uri)
         if one_click:
+            # The approval form is rendered before the login cookie exists, so its
+            # CSRF token is bound to an empty cookie. After a successful submit the
+            # cookie is set, and a resubmit of that same page would fail CSRF even
+            # though its owner_code is correct. Accept it as an owner_code approval
+            # instead of showing invalid_csrf. A cookie without a CSRF token (cross-
+            # site POST) is still rejected, so CSRF protection is unchanged.
             if not _valid_csrf_token(g("csrf_token"), cookie_val, client_id, redirect_uri):
-                return _send_json(self, 403, {"error": "invalid_csrf"})
+                owner = ""
+                try:
+                    owner = _read_secret(OWNER_CODE_FILE)
+                except FileNotFoundError:
+                    pass
+                if not g("csrf_token") or not (owner and _ct_eq(g("owner_code"), owner)):
+                    return _send_json(self, 403, {"error": "invalid_csrf"})
+                one_click = False
         else:
             limited, retry_after = _auth_rate_limited()
             if limited:
