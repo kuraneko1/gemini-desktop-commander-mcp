@@ -16,7 +16,7 @@
 
 そのあと §7 でツール権限を設定し、§8 で動作確認、§9〜§10 が保守と撤収です。
 
-前提: Linux（systemd、実機＋CI 検証済み）/ macOS（E2E は CI 検証済み・launchd は構文チェック済み）/ Windows（PowerShell + Task Scheduler、CI 検証済み）、Node.js **22.12+**（npx）、Python 3.9+、Google アカウント（Gemini）、Tailscale アカウント。
+前提: Linux（systemd）/ macOS（launchd）/ Windows（PowerShell + タスクスケジューラ）。3OS とも CI でインストーラの実行から全フローの疎通まで検証しています（Linux は実機でも運用中）。Node.js **22.12+**（同梱の npm を使います）、Python 3.9+、Google アカウント（Gemini）、Tailscale アカウント。
 
 ## 1. Tailscale の導入
 
@@ -48,57 +48,80 @@ git clone https://github.com/kuraneko1/gemini-desktop-commander-mcp.git
 cd gemini-desktop-commander-mcp
 ```
 
-### macOS の場合（launchd）
+OS ごとのインストーラを1本実行すると、次のことをまとめて行います（3OS とも同じ構成です）:
 
-同梱のスクリプト1本で `~/services/mcp-auth-proxy/` への配置と `~/Library/LaunchAgents/` への常駐登録・起動まで行います（手順3の `MCP_PUBLIC_HOST` 設定も含むので、実行後はそのまま手順3の `owner_code` 確認へ進んでください）:
+- supergateway と Desktop Commander を `~/services/mcp-bridge/`（Windows は `%USERPROFILE%\services\mcp-bridge\`）に npm で固定導入する（バージョンの範囲は `bridge/package.json`）
+- `server.py` を `~/services/mcp-auth-proxy/` に配置し、公開ホスト名（`MCP_PUBLIC_HOST`）を設定する
+- 常駐登録（systemd ユーザーサービス / LaunchAgent / タスクスケジューラ）して起動し、127.0.0.1:8010（ブリッジ）と 127.0.0.1:8020（プロキシ）が応答するまで確認する
+
+ブリッジは `npx` を使わず、固定導入したファイルを `node` の絶対パスで直接起動します。以前の `npx -y supergateway ...` 構成では、長期稼働中に npx のキャッシュ（`~/.npm/_npx/`）が消えると、動き続けている supergateway がリクエストのたびにエラーのスタックトレースをログへ出し続けることがありました（実環境で7日間に17万行超）。
+
+インストーラは何度実行しても同じ状態になります。アップデートや旧構成からの移行も、同じコマンドの再実行で行います（§9）。
+
+127.0.0.1:8010 / 8020 を別のプロセスが使っている場合、インストーラはそのプロセスを表示してエラーで止まります（他のサービスを勝手に止めません）。ポートを変える場合は環境変数 `MCP_UPSTREAM_PORT`（ブリッジ）/ `MCP_PROXY_PORT`（プロキシ）を付けて実行します（Linux / macOS の例: `MCP_UPSTREAM_PORT=18010 MCP_PROXY_PORT=18020 ./systemd/install.sh ...`。Windows はユーザー環境変数として設定してから実行）。
+
+### Linux の場合（systemd）
+
+```bash
+./systemd/install.sh <マシン名>.<tailnet名>.ts.net
+curl -s http://127.0.0.1:8020/healthz   # "ok" と返れば起動しています
+```
+
+- `~/.config/systemd/user/` に `desktop-commander-bridge.service` と `mcp-auth-proxy.service` を書き込み、有効化して（再）起動します
+- ユニットには、実行時の `node` / `python3` の絶対パスが書き込まれます（nvm / fnm / volta などでも `PATH` の追記は不要です）。別の Node.js / Python を使う場合は `MCP_NODE=/path/to/node` / `MCP_PYTHON=/path/to/python3` を付けて実行します。nvm などで Node.js を入れ替えて古いバージョンを削除したときは、インストーラを再実行してください
+- 既存のユニットファイルを書き換えるときは、元のファイルを `~/services/mcp-auth-proxy/unit-backup/` に退避します。独自の設定（`MCP_TRUSTED_REDIRECT_HOSTS` など）は `systemctl --user edit mcp-auth-proxy.service` で作るドロップインに書いておけば、再実行しても消えません
+- SSH ログアウト後もサービスを動かし続けたい場合は `sudo loginctl enable-linger $USER` を一度実行しておいてください（未設定ならインストーラが案内を表示します）
+
+ブリッジのユニットには `--host 127.0.0.1` が入っています。**この指定を外すと Desktop Commander が認証なしで直接公開されてしまいます。**絶対に外さないでください。
+
+インストーラを使わずに手で配置する場合は、次のとおりです（ブリッジの導入には同梱の `bridge/install.sh` を使います）:
+
+```bash
+bridge/install.sh "$(node -p process.execPath)" ~/services/mcp-bridge
+mkdir -p ~/services/mcp-auth-proxy ~/.config/systemd/user
+cp proxy/server.py ~/services/mcp-auth-proxy/
+cp systemd/*.service ~/.config/systemd/user/
+# ブリッジのユニットの /usr/bin/node（2か所）を実際の node の絶対パスに置き換える
+sed -i "s|/usr/bin/node|$(node -p process.execPath)|g" ~/.config/systemd/user/desktop-commander-bridge.service
+# mcp-auth-proxy.service の MCP_PUBLIC_HOST を公開ホスト名に書き換えてから:
+systemctl --user daemon-reload
+systemctl --user enable desktop-commander-bridge.service mcp-auth-proxy.service
+systemctl --user restart desktop-commander-bridge.service mcp-auth-proxy.service
+```
+
+`enable --now` は既に動いているサービスを起動し直さないため、更新を反映するには `restart` を使います。
+
+### macOS の場合（launchd）
 
 ```bash
 ./launchd/install.sh <マシン名>.<tailnet名>.ts.net
 curl -s http://127.0.0.1:8020/healthz   # "ok" と返れば起動しています
 ```
 
+- `~/Library/LaunchAgents/` に `com.mcp.desktop-commander-bridge` / `com.mcp.auth-proxy` を登録して起動します。**GUI でログインしているユーザーで実行してください**（SSH だけの接続では LaunchAgent を登録できません）
+- launchd の `PATH` は最小限なので、`node` / `python3` の絶対パスを plist に書き込みます（`MCP_NODE` / `MCP_PYTHON` で指定も可能）。Homebrew の `/opt/homebrew/bin/node` はそのまま使うので、`brew upgrade` 後も動きます
+- plist に手で追加した環境変数（例: `MCP_TRUSTED_REDIRECT_HOSTS`）は、再実行しても引き継がれます
+- ログは `~/Library/Logs/desktop-commander-bridge.log` / `~/Library/Logs/mcp-auth-proxy.log` です（§9）
+
 ### Windows の場合（PowerShell / タスクスケジューラ）
 
-PowerShell で同梱のスクリプトを実行すると、`%USERPROFILE%\services\mcp-auth-proxy\` への配置と、ログオン時自動起動タスク（`DesktopCommanderBridge` / `McpAuthProxy`）の登録・起動まで行います（実行後は手順3の `owner_code` 確認へ進んでください。Windows 既定の ExecutionPolicy が `Restricted` のため `-ExecutionPolicy Bypass` 付きで実行します）:
+Windows 既定の ExecutionPolicy が `Restricted` のため、`-ExecutionPolicy Bypass` 付きで実行します:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\windows\install-tasks.ps1 -PublicHost <マシン名>.<tailnet名>.ts.net
 Invoke-RestMethod http://127.0.0.1:8020/healthz   # "ok" と返れば起動しています
 ```
 
-### Linux の場合（systemd）
+- `%USERPROFILE%\services\mcp-auth-proxy\` への配置と、ログオン時自動起動タスク（`DesktopCommanderBridge` / `McpAuthProxy`）の登録・起動まで行います
+- タスクは `wscript.exe` と同梱の `run-hidden.vbs` を経由して PowerShell を非表示で起動するため、**ウィンドウは表示されません**。Windows 11 で既定のターミナルが Windows Terminal の場合、`powershell.exe -WindowStyle Hidden` だけではウィンドウが出てしまい、誤って閉じるとサービスが止まる問題への対策です
+- 再実行（アップデート）時は、動いているタスクを止めたうえで、タスクを止めただけでは残ってしまう子プロセス（powershell / cmd / node / python）のうち**このサービスのものだけ**を終了し、ポートが空くのを待ってから更新・起動します。Claude Desktop などが起動した別の Desktop Commander には触れません
+- インストール時の `node.exe` のパスを `%USERPROFILE%\services\mcp-bridge\node-path.txt` に記録し、ブリッジはその node で起動します
 
-リポジトリのファイルを配置してブリッジを起動します:
+## 3. 認証プロキシの確認と owner_code
 
-```bash
-mkdir -p ~/services/mcp-auth-proxy ~/.config/systemd/user
-cp proxy/server.py ~/services/mcp-auth-proxy/
-cp systemd/*.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now desktop-commander-bridge.service
-```
+公開ホスト名（`MCP_PUBLIC_HOST`、スキームなし）はインストーラが設定済みです。ホスト名を変えるときは、新しいホスト名でインストーラを再実行してください（手で配置した Linux の場合は `~/.config/systemd/user/mcp-auth-proxy.service` の `Environment=MCP_PUBLIC_HOST=...` を書き換えて `daemon-reload` と `restart`）。
 
-ブリッジのユニットには `--host 127.0.0.1` が入っています。**この指定を外すと Desktop Commander が認証なしで直接公開されてしまいます。**絶対に外さないでください。
-
-補足: ユニットの `ExecStart` は `/usr/bin/npx` を指しています。nvm / fnm / volta などで Node.js を入れている場合は `which npx` の結果に合わせて書き換えてください（書き換えたら `systemctl --user daemon-reload` を再実行）。それでもブリッジが起動しない場合は、内側で呼ばれる `npx` / `node` が systemd ユーザーセッションの `PATH` で見つかっていない可能性があります。ユニットに `Environment=PATH=<node の bin ディレクトリ>:/usr/local/bin:/usr/bin:/bin` を追記してください。また、SSH ログアウト後もサービスを動かし続けたい場合は `loginctl enable-linger $USER` を一度実行しておいてください。
-
-## 3. 認証プロキシの起動
-
-`~/.config/systemd/user/mcp-auth-proxy.service` の `MCP_PUBLIC_HOST` を、手順1の公開ホスト名（スキームなし）に書き換えます:
-
-```
-Environment=MCP_PUBLIC_HOST=<マシン名>.<tailnet名>.ts.net
-```
-
-書き換えたら、反映のために daemon-reload してから起動します:
-
-```bash
-systemctl --user daemon-reload
-systemctl --user enable --now mcp-auth-proxy.service
-curl -s http://127.0.0.1:8020/healthz   # "ok" と返れば起動しています
-```
-
-初回起動で `~/.config/mcp-auth-proxy/` に秘密ファイルが自動生成されます（すべて権限 0600）:
+初回起動で `~/.config/mcp-auth-proxy/`（Windows は `%USERPROFILE%\.config\mcp-auth-proxy\`）に秘密ファイルが自動生成されます（すべて権限 0600）:
 
 | ファイル | 役割 |
 |---|---|
@@ -164,7 +187,7 @@ python3 proxy/flow_test.py http://127.0.0.1:8020
 
 `ALL PASS` と出ればサーバー側は完成です。
 
-なお、初回は npx が supergateway と Desktop Commander をダウンロードするため、起動直後は一時的に 502 や応答遅延が起きることがあります。その場合は少し待ってから再実行してください。
+なお、パッケージのダウンロードはインストール時に済んでいますが、Desktop Commander は接続（セッション）ごとに起動するため、最初の応答に数秒かかることがあります。502 が続く場合はブリッジのログ（§9）を確認してください。
 
 ## 6. Gemini に登録する
 
@@ -184,6 +207,7 @@ python3 proxy/flow_test.py http://127.0.0.1:8020
 - **2回目以降もワンクリックにならず、毎回 `owner_code` を求められる**: ワンクリック承認は、リダイレクト先のホストが `MCP_TRUSTED_REDIRECT_HOSTS`（既定 `oauth-redirect.googleusercontent.com,gemini.google.com`）にある場合だけです。Gemini が別のホストを使う場合は、承認画面に表示されるリダイレクト先ホスト（プロキシのログ `approved ... redirect_host=` にも出ます）を確認し、そのホストをサービスの環境変数 `MCP_TRUSTED_REDIRECT_HOSTS`（カンマ区切り）に追加して再起動してください。分からなければそのまま毎回入力する運用でも安全です
 
 - **正しいはずのコードを入力しても `access_denied` になる**: パスワードマネージャーの自動入力などで入力値が化けることがあります（実測あり）。欄を一度空にして、ゆっくり手入力し直してみてください。それでもうまくいかない場合は予備手段として `proxy/approve_latest.py` があります（サーバー上で承認を代行するスクリプト。使い方は FOR_AI.md の「承認の自動解決フロー」参照）
+- **承認ボタンで `{"error": "invalid_csrf"}` になる**: 承認ページが古くなっています（15分以上経過、別タブで承認した後など）。ページを再読み込みしてから押し直してください。
 - **保存ダイアログが出ず「接続中に問題が発生しました」になる**: 一度アプリを削除して、手順6を最初からやり直してください。再試行で直る場合があります
 
 ## 7. ツール権限の設定
@@ -208,21 +232,51 @@ Gemini で新しいチャットを開き、入力欄で `@` を打って自分�
 - トークンの有効期限は30日で、クライアント側が自動更新するので、普段は意識する必要がありません
 - PC やサービスを再起動しても Gemini の登録は消えません（`store.json` に永続化されています）
 - `owner_code` を変えたくなったら `~/.config/mcp-auth-proxy/owner_code` の中身を書き換えるだけです（再起動不要）
-- ログの確認:
-  - Linux: `journalctl --user -u mcp-auth-proxy.service -f`
-  - macOS: `tail -f ~/Library/Logs/mcp-auth-proxy.log`
-  - Windows (PowerShell): `Get-Content "$HOME\.config\mcp-auth-proxy\proxy.log" -Wait`
-- **トークンや Cookie の漏洩が疑われる場合の緊急失効**（`owner_code` の書き換えだけでは発行済みのアクセストークン・リフレッシュトークン・ログイン Cookie・`master_bearer` は失効しません）:
-  1. 認証プロキシを停止する（例 Linux: `systemctl --user stop mcp-auth-proxy.service`）
-  2. `~/.config/mcp-auth-proxy/` 内の `store.json`・`owner_code`・`master_bearer`・`cookie_secret` を削除する
-  3. 認証プロキシを再起動する（秘密ファイルが新しいランダム値で自動再生成されます）
-  4. Gemini 側のカスタムアプリを作り直す
+
+### アップデート
+
+リポジトリを更新して、§2 と同じインストーラを同じ引数でもう一度実行します:
+
+```bash
+cd gemini-desktop-commander-mcp
+git pull
+./systemd/install.sh <マシン名>.<tailnet名>.ts.net     # macOS: ./launchd/install.sh <マシン名>.<tailnet名>.ts.net
+```
+
+```powershell
+# Windows
+git pull
+powershell -ExecutionPolicy Bypass -File .\windows\install-tasks.ps1 -PublicHost <マシン名>.<tailnet名>.ts.net
+```
+
+- 旧プロセスの停止、`server.py`・起動スクリプト・常駐設定の更新、supergateway / Desktop Commander の `npm update`（`bridge/package.json` の範囲内の最新版へ）、再起動、疎通確認までを自動で行います。更新に失敗した場合、Windows では元のタスクを起動し直してからエラーで止まります
+- `npx -y supergateway ...` で動かしていた旧構成からの移行も同じ手順です。macOS / Windows では、旧構成で肥大化したログが新しい構成の初回起動時に `.old` へ退避されます（不要なら削除して構いません）。`~/.npm/_npx/` は npm のキャッシュなので、残しても削除しても動作に影響しません
+- Linux で、このリポジトリとは別名のユニット（例: 自作の `desktop-commander-mcp.service`）がポート 8010 を使っている場合、インストーラは何も変更せずに止まります。そのユニットを `systemctl --user disable --now <ユニット名>` で止めてから再実行してください
+- `bridge/package.json` の範囲を超える更新（Desktop Commander の新しいマイナー版など）は、範囲を更新したリポジトリを `git pull` してから再実行すると入ります
+
+### ログ
+
+- Linux: `journalctl --user -u mcp-auth-proxy.service -f`（ブリッジは `-u desktop-commander-bridge.service`。サイズは journald が管理します）
+- macOS: `tail -f ~/Library/Logs/mcp-auth-proxy.log`（ブリッジは `~/Library/Logs/desktop-commander-bridge.log`）
+- Windows (PowerShell): `Get-Content "$HOME\.config\mcp-auth-proxy\proxy.log" -Wait`（ブリッジは同じフォルダの `bridge.log`。UTF-8）
+- macOS / Windows のログファイルは、サービスの起動（再起動）のたびに 10MB を超えていれば `<名前>.old` に移します（1世代だけ保持）。動き続けている間は伸び続けるので、長期間再起動しない場合はときどきインストーラを再実行するなどして再起動してください
+- ブリッジのログ（supergateway の既定のログレベル）には、MCP のリクエスト/レスポンスの本文（読み取ったファイルの内容やコマンドの出力を含む）がそのまま記録されます。ログファイルの扱いには注意してください
+
+### 緊急失効
+
+**トークンや Cookie の漏洩が疑われる場合**（`owner_code` の書き換えだけでは発行済みのアクセストークン・リフレッシュトークン・ログイン Cookie・`master_bearer` は失効しません）:
+
+1. 認証プロキシを停止する（Linux: `systemctl --user stop mcp-auth-proxy.service`、macOS: `./launchd/uninstall.sh`、Windows: `powershell -ExecutionPolicy Bypass -File .\windows\uninstall-tasks.ps1`）
+2. `~/.config/mcp-auth-proxy/` 内の `store.json`・`owner_code`・`master_bearer`・`cookie_secret` を削除する
+3. 認証プロキシを起動する（Linux: `systemctl --user start mcp-auth-proxy.service`、macOS / Windows: §2 のインストーラを再実行）。秘密ファイルが新しいランダム値で自動再生成されます
+4. Gemini 側のカスタムアプリを作り直す
 
 ## 10. やめるとき
 
 1. Gemini のアプリ連携からカスタムアプリを削除
 2. `sudo tailscale funnel reset`（macOS / Windows は `tailscale funnel reset`）で公開を停止
 3. 常駐サービスを停止・削除:
-   - Linux: `systemctl --user disable --now mcp-auth-proxy.service desktop-commander-bridge.service`
+   - Linux: `./systemd/uninstall.sh`
    - macOS: `./launchd/uninstall.sh`
-   - Windows (PowerShell): `powershell -ExecutionPolicy Bypass -File .\windows\uninstall-tasks.ps1`
+   - Windows (PowerShell): `powershell -ExecutionPolicy Bypass -File .\windows\uninstall-tasks.ps1`（タスクの子プロセスも含めて停止します）
+4. 不要になったファイルを削除: `~/services/mcp-bridge/`、`~/services/mcp-auth-proxy/`、`~/.config/mcp-auth-proxy/`（秘密ファイルを含む）。Windows は `%USERPROFILE%` 配下の同名フォルダ、macOS は `~/Library/Logs/` のログも

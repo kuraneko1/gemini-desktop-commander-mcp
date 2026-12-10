@@ -7,35 +7,27 @@
 1. **秘密情報を出力・記録しない。** `owner_code`、`master_bearer`、`cookie_secret`、`store.json` の中身を、チャット・ログ・コミット・メモリに書かない。存在確認はファイル名と権限（0600）まで。ハッシュの先頭数文字での照合は可。
 2. **`owner_code` の入力はユーザーが行う。** Gemini 登録フローの承認ページでは、コードを入力せずに停止し、ユーザーに操作を引き継ぐ。サーバー側で承認を代行する「自動解決」（`proxy/approve_latest.py`）は、**毎回、実行前に必ずユーザーへ「承認をサーバー側で自動解決してもいいですか」と確認し、明示的な同意を得てから**使うこと。過去の同意や推測で代用しない（詳細は下の「承認の自動解決フロー」）。
 3. **Desktop Commander / supergateway を localhost 以外に bind しない。** supergateway の `--host 127.0.0.1` は必須。公開はプロキシ経由だけ。
-4. **稼働中の既存サービスを勝手に止めない。** ポート（既定: プロキシ 8020、上流 8010）が使用中なら、既定値を変えるかユーザーに確認する。
-5. 公開ホスト名・ユーザー名などの環境固有値を、このリポジトリのファイルに書き戻さない（導入先の systemd ユニットの Environment 行だけに書く）。
+4. **稼働中の既存サービスを勝手に止めない。** ポート（既定: プロキシ 8020、上流 8010）が使用中なら、既定値を変えるかユーザーに確認する。インストーラはこのリポジトリ自身のサービス以外がポートを使っていると、何も変更せずに使用中のプロセスを表示して止まる。そのプロセス（別名で動いている旧ブリッジなど）を止めるのは、ユーザーの同意を得てからにする。
+5. 公開ホスト名・ユーザー名などの環境固有値を、このリポジトリのファイルに書き戻さない（インストーラの引数で渡す。値は導入先のユニット / plist / `public_host` にだけ書かれる）。
 
 ## 導入手順
 
-前提: Linux（systemd、実機＋CI 検証済み）/ macOS（E2E は CI 検証済み・launchd は構文チェック済み）/ Windows（PowerShell + Task Scheduler、CI 検証済み）、Node.js **22.12+**（npx が使えること）、Python 3.9+、Tailscale（公開は Funnel を使う。未導入なら公式インストーラ/公式アプリで導入しログインまで済ませる）。
+前提: Linux（systemd、実機＋CI 検証済み）/ macOS（launchd、CI 検証済み）/ Windows（PowerShell + Task Scheduler、CI 検証済み）。CI は3OS ともインストーラの実行・再実行（アップデート）・アンインストールと全フロー疎通を検証している。Node.js **22.12+**（同梱の npm を使う）、Python 3.9+、Tailscale（公開は Funnel を使う。未導入なら公式インストーラ/公式アプリで導入しログインまで済ませる）。
 
-まず対象マシンの OS を確認し、OS に合わせてステップ1〜3を実行する:
+構成の要点（3OS 共通）: supergateway と Desktop Commander は `~/services/mcp-bridge/` に npm で固定導入し（バージョン範囲は `bridge/package.json`）、`node` の絶対パスで直接起動する。**`npx -y supergateway ...` では起動しない**（npx キャッシュ `~/.npm/_npx/` が消えると稼働中のブリッジが ENOENT のスタックトレースを出し続ける、issue #8）。`server.py` は `~/services/mcp-auth-proxy/`、秘密ファイルは `~/.config/mcp-auth-proxy/`。
 
-- **macOS の場合**: リポジトリ取得後、`./launchd/install.sh <公開ホスト名>` を実行するだけで配置・`MCP_PUBLIC_HOST` 設定・LaunchAgent 登録・起動まで完了する。`curl -s http://127.0.0.1:8020/healthz` で `ok` を確認し、ステップ4へ進む（ログは `~/Library/Logs/mcp-auth-proxy.log`）。
-- **Windows の場合**: PowerShell で `powershell -ExecutionPolicy Bypass -File .\windows\install-tasks.ps1 -PublicHost <公開ホスト名>` を実行するだけで配置・`public_host` 保存・Scheduled Task 登録・起動まで完了する。`Invoke-RestMethod http://127.0.0.1:8020/healthz` で `ok` を確認し、ステップ4へ進む（ログは `$HOME\.config\mcp-auth-proxy\proxy.log`）。
-- **Linux の場合**: 以下のステップ1〜3を実行する。
-
-1. 配置（リポジトリ未取得なら先に `git clone https://github.com/kuraneko1/gemini-desktop-commander-mcp.git` を実行し、そのディレクトリに入ってから）:
+1. リポジトリ未取得なら `git clone https://github.com/kuraneko1/gemini-desktop-commander-mcp.git` を実行し、そのディレクトリに入る。
+2. 対象マシンの OS を確認し、OS のインストーラを実行する。どれも配置・ブリッジの npm 導入・`MCP_PUBLIC_HOST` 設定・常駐登録・起動・疎通確認（127.0.0.1:8010 と `/healthz`）まで行い、失敗すれば非ゼロで終わる。何度実行しても同じ状態になる（アップデートも同じコマンド）:
+   - **Linux**: `./systemd/install.sh <公開ホスト名>`（systemd ユーザーサービス。`node` / `python3` の絶対パスをユニットに書き込む。別の Node.js は `MCP_NODE=...`）。SSH ログアウト後も動かし続けるなら、ユーザーに確認のうえ `sudo loginctl enable-linger $USER` を一度実行する。ログは `journalctl --user -u mcp-auth-proxy.service`。
+   - **macOS**: `./launchd/install.sh <公開ホスト名>`（LaunchAgent。GUI ログイン中のユーザーで実行する必要があり、SSH だけの接続では登録に失敗する）。ログは `~/Library/Logs/mcp-auth-proxy.log`。
+   - **Windows**: PowerShell で `powershell -ExecutionPolicy Bypass -File .\windows\install-tasks.ps1 -PublicHost <公開ホスト名>`（タスクスケジューラ。`wscript.exe` + `run-hidden.vbs` 経由でウィンドウを出さずに起動する。再実行時は旧タスクと残存子プロセスを止めてから更新する）。ログは `$HOME\.config\mcp-auth-proxy\proxy.log`。
+   ポートを変える場合は `MCP_PROXY_PORT` / `MCP_UPSTREAM_PORT` を付けて実行する（Windows はユーザー環境変数として設定）。
+3. 確認:
    ```bash
-   mkdir -p ~/services/mcp-auth-proxy ~/.config/systemd/user
-   cp proxy/server.py ~/services/mcp-auth-proxy/
-   cp systemd/desktop-commander-bridge.service systemd/mcp-auth-proxy.service ~/.config/systemd/user/
-   ```
-2. `~/.config/systemd/user/mcp-auth-proxy.service` の `MCP_PUBLIC_HOST` を公開ホスト名（スキームなし）に書き換える。ポートを変える場合は `MCP_PROXY_PORT` / `MCP_UPSTREAM_PORT` とブリッジ側の `--port` を揃える。
-3. 起動:
-   ```bash
-   systemctl --user daemon-reload
-   systemctl --user enable --now desktop-commander-bridge.service mcp-auth-proxy.service
-   systemctl --user is-active desktop-commander-bridge.service mcp-auth-proxy.service
-   curl -s http://127.0.0.1:8020/healthz   # -> ok
+   curl -s http://127.0.0.1:8020/healthz   # -> ok（Windows: Invoke-RestMethod http://127.0.0.1:8020/healthz）
    ```
    初回起動で `~/.config/mcp-auth-proxy/` に秘密ファイルが自動生成される。`ls -l` で 0600 を確認する（中身は見ない）。
-   ブリッジが起動しない場合は Node.js の配置を確認する。ユニットの `ExecStart` は `/usr/bin/npx` だが、nvm / fnm / volta 環境では `which npx` の結果に書き換えるだけでは不十分で、内側の `npx` / `node` が systemd ユーザーセッションの `PATH` で見つからないと落ちる。その場合はブリッジのユニットに `Environment=PATH=<node の bin ディレクトリ>:/usr/local/bin:/usr/bin:/bin` を追記する。また、SSH ログアウト後も動かし続けるなら `loginctl enable-linger $USER` を一度実行しておく。
+   インストーラを使わない手動配置（Linux）が必要な場合は [FOR_HUMANS.md](FOR_HUMANS.md) §2 の手順に従う。ブリッジのユニットの `--host 127.0.0.1` は絶対に外さない。
 4. 公開（Tailscale Funnel）: Gemini は Google 側サーバーから接続してくるため公開 URL が必須で、tailnet 内限定のアドレスでは動かない。公開ホスト名は `<マシン名>.<tailnet名>.ts.net` で、`MCP_PUBLIC_HOST` と一致させる。フルホスト名は通常の `tailscale status` には出ないため、`tailscale status --self --json | grep DNSName` で確認する。公開ホストは原則この用途に占有させる（他の Funnel / Serve と併用しない）。ただし既存の公開サービスが同じホスト名の 443 を使っている場合は、占有を強制せず、前面リバースプロキシで `/.well-known/`・`/oauth/`・`/mcp` の3系統だけを認証プロキシへ回す相乗り構成を提案する（[FOR_HUMANS.md](FOR_HUMANS.md) ステップ4の「既存の公開サービスと相乗りする場合」参照）。
    ```bash
    sudo tailscale funnel --bg 8020   # 初回は案内 URL を開いて Funnel を有効化してから再実行（管理画面で HTTPS 証明書の有効化も必要）
@@ -63,7 +55,7 @@
 承認ページでユーザーのコード入力が弾かれる（`access_denied`）場合などに使える予備手段。**勝手に実行してはいけない。** 手順:
 
 1. ユーザーに状況を伝え、**「承認をサーバー側で自動解決してもいいですか」と必ず確認する**。同意が得られなければ使わない（ユーザーが自分で入力するのを待つ）。
-2. 同意が得られたら、対象ホスト上で `proxy/approve_latest.py` を実行する（macOS / Windows など systemd 外の環境では `MCP_PROXY_LOG` にプロキシのログファイルパスを指定して実行する）。これはジャーナルまたはログから保留中の Gemini の authorize リクエストを取り出し、`owner_code` をホスト内だけで使って承認を送信し、遷移先 URL（ワンタイム・10分有効・PKCE で Gemini に紐付いた認可コードを含む）を表示するスクリプト。`owner_code` 自体はホストの外に出ない。
+2. 同意が得られたら、対象ホスト上で `proxy/approve_latest.py` を実行する（プロキシのログは Linux は journald、macOS は `~/Library/Logs/mcp-auth-proxy.log`、Windows は `%USERPROFILE%\.config\mcp-auth-proxy\proxy.log`。どちらのファイルも起動時に 10MB を超えていれば `.old` に退避される。既定の場所で見つからない場合は `MCP_PROXY_LOG` にログファイルのパスを指定する）。これはジャーナルまたはログから保留中の Gemini の authorize リクエストを取り出し、`owner_code` をホスト内だけで使って承認を送信し、遷移先 URL（ワンタイム・10分有効・PKCE で Gemini に紐付いた認可コードを含む）を表示するスクリプト。`owner_code` 自体はホストの外に出ない。
 3. 表示された URL を、接続フローを開始したユーザーのブラウザで開く（開く操作はユーザーに任せても、ブラウザ操作の許可がある範囲で代行してもよい）。**ただし URL の渡し方には下記の「転記事故の防止」を必ず守ること。また、Google 側のセッションは短命で、「接続」を押してから十数分空くと `Session token is expired` で失敗する（実測）。承認の発行とリダイレクトは間を空けずに続けて行うこと。失敗したら新しいフローで承認ページまで進み直し、新しい承認を発行する。**
 4. Gemini の連携ページで「接続済み」になったことと、チャットで `@アプリ名` メンション付きの実呼び出しが成功することを確認して完了とする。
 
@@ -105,8 +97,14 @@ Gemini 側のアプリ設定では、ツールごとに呼び出し時の権限�
 | 保存ダイアログで「サーバーへの接続中に問題が発生しました」 | トークン交換後の `/mcp` が 400 になっていないかプロキシのログを見る。Google のクライアントは本文を chunked で送るため、プロキシが chunked をデコードできることが必須（同梱の `server.py` は対応済み）。前段に nginx 等がいる構成では表面化しない |
 | 接続が数日で切れる | アクセストークン TTL とリフレッシュ設定（`MCP_ACCESS_TTL` / `MCP_REFRESH_ROTATE`）。既定は30日／非ローテーション |
 | 再起動で登録が消える | `MCP_PROXY_CONF` の `store.json` が永続領域にあるか |
-| `HEAD /mcp 501` のログ | Gemini のプローブ。無害 |
-| 上流 502 | `desktop-commander-bridge.service` の状態と `npx` の初回ダウンロード完了を待つ（初回 initialize は遅い） |
+| `HEAD /mcp 401` のログ | Gemini の接続プローブ。無害 |
+| 承認で `invalid_csrf` | 承認ページが古い。再読み込みしてから押し直す（`owner_code` 欄のあるページは再送信でも通る） |
+| `POST /mcp 401` の直後に `400 Bad request syntax ('{"jsonrpc":...` | 旧 `server.py` の不具合（本文を読まずに 401 を返し、残った本文を次のリクエストとして解釈していた）。最新の `server.py` を配置してプロキシを再起動する |
+| 上流 502 | ブリッジの状態とログ（Linux: `systemctl --user status desktop-commander-bridge.service` / `journalctl --user -u desktop-commander-bridge.service`、macOS: `~/Library/Logs/desktop-commander-bridge.log`、Windows: `bridge.log`）。Desktop Commander はセッションごとに起動するので最初の initialize は数秒かかる |
+| ブリッジのログに `ENOENT ... package.json` が大量に出る | `npx` で起動する旧構成。`git pull` してインストーラを再実行し、`~/services/mcp-bridge` の固定導入に移行する |
+| アップデートしたのに旧バージョンが動いている | Linux の `enable --now` や Windows の旧 install-tasks.ps1 は稼働中のプロセスを置き換えない。最新のインストーラを再実行する（旧プロセスの停止・再起動・疎通確認まで行う） |
+| インストーラが「is already in use」/「still in use」（ポート使用中）で止まる | 表示されたプロセスを確認する。別名のユニット等で動いている旧ブリッジなら、ユーザーの同意を得て停止・無効化してから再実行する（ハードルール4） |
+| Windows でターミナルのウィンドウが出る / 閉じるとサービスが止まる | 旧構成（`powershell.exe -WindowStyle Hidden` 直接起動）。install-tasks.ps1 を再実行して `wscript.exe` + `run-hidden.vbs` 経由に切り替える |
 
 ## やってはいけないこと
 

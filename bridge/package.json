@@ -1,0 +1,10 @@
+{
+  "name": "mcp-bridge",
+  "private": true,
+  "description": "Fixed local install of supergateway + Desktop Commander for gemini-desktop-commander-mcp (installed into ~/services/mcp-bridge by the OS installers). Upgrade within these ranges by re-running the installer (it runs `npm update`).",
+  "license": "MIT",
+  "dependencies": {
+    "@wonderwhy-er/desktop-commander": "^0.3.5",
+    "supergateway": "^4.4.0"
+  }
+}

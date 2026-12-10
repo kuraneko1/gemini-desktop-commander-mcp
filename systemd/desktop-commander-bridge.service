@@ -4,12 +4,25 @@ After=network.target
 
 [Service]
 Type=simple
-# supergateway exposes the stdio MCP server (Desktop Commander) as
-# streamable HTTP on 127.0.0.1:8010. --host 127.0.0.1 is essential:
-# without it supergateway listens on all interfaces and bypasses the
-# OAuth proxy.
-ExecStart=/usr/bin/npx -y supergateway --stdio "npx -y @wonderwhy-er/desktop-commander" --outputTransport streamableHttp --stateful --host 127.0.0.1 --port 8010 --streamableHttpPath /mcp
-Restart=on-failure
+# Recommended: run systemd/install.sh, which installs supergateway + Desktop
+# Commander into ~/services/mcp-bridge (bridge/install.sh) and renders this
+# file with your absolute node path. For a manual install, replace both
+# /usr/bin/node below with the output of `node -p process.execPath`.
+#
+# Both packages run from that fixed directory with `node <entry>.js`, never
+# via npx: a purged ~/.npm/_npx cache used to leave the running gateway
+# spamming ENOENT stack traces forever (issue #8). Upgrade = re-run the installer.
+#
+# --host 127.0.0.1 is essential: without it supergateway listens on all
+# interfaces and bypasses the OAuth proxy.
+#
+# The --stdio command is run by supergateway through /bin/sh, hence the
+# single quotes around each path inside it.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/node "%h/services/mcp-bridge/node_modules/supergateway/dist/index.js" --stdio "'/usr/bin/node' '%h/services/mcp-bridge/node_modules/@wonderwhy-er/desktop-commander/dist/index.js'" --outputTransport streamableHttp --stateful --host 127.0.0.1 --port 8010 --streamableHttpPath /mcp
+# supergateway exits with status 0 on SIGHUP/SIGINT/stdin EOF, which
+# Restart=on-failure would not bring back.
+Restart=always
 RestartSec=3
 
 [Install]

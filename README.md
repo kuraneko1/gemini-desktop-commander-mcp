@@ -21,11 +21,11 @@ flowchart LR
     S -->|stdio| D["Desktop Commander"]
 ```
 
-Desktop Commander / supergateway は `127.0.0.1` のみに bind し、ポートルート（RFC 9728 の `/.well-known/oauth-protected-resource` 発見のため）にプロキシだけを公開します。
+Desktop Commander / supergateway は `127.0.0.1` のみに bind し、ポートルート（RFC 9728 の `/.well-known/oauth-protected-resource` 発見のため）にプロキシだけを公開します。supergateway と Desktop Commander は `~/services/mcp-bridge/` に npm で固定導入し、`node` で直接起動します（`npx` は使いません。npx キャッシュ消失時のログ暴走対策）。
 
 ## クイックスタート
 
-前提: **Linux / macOS / Windows（3OS とも CI 検証済み）**、Node.js **22.12+**（npx）、Python 3.9+、Tailscale アカウント。詳細・トラブルシューティングは [FOR_HUMANS.md](FOR_HUMANS.md) / [FOR_AI.md](FOR_AI.md) を参照してください。
+前提: **Linux / macOS / Windows（3OS とも CI でインストーラ実行から疎通まで検証）**、Node.js **22.12+**（npm）、Python 3.9+、Tailscale アカウント。詳細・トラブルシューティングは [FOR_HUMANS.md](FOR_HUMANS.md) / [FOR_AI.md](FOR_AI.md) を参照してください。
 
 ```bash
 # 1. Tailscale 導入と公開ホスト名（<マシン名>.<tailnet名>.ts.net）確認
@@ -34,16 +34,12 @@ curl -fsSL https://tailscale.com/install.sh | sh
 sudo tailscale up
 tailscale status --self --json | grep DNSName   # Windows PowerShell: Select-String DNSName
 
-# 2-3. リポジトリ取得とサービス起動（OS別）
+# 2-3. リポジトリ取得とサービス起動（OS別。どれも配置・常駐登録・起動・疎通確認まで自動）
 git clone https://github.com/kuraneko1/gemini-desktop-commander-mcp.git
 cd gemini-desktop-commander-mcp
 
-# [Linux (systemd)] ※ mcp-auth-proxy.service の MCP_PUBLIC_HOST を公開ホスト名に書き換えてから起動
-mkdir -p ~/services/mcp-auth-proxy ~/.config/systemd/user
-cp proxy/server.py ~/services/mcp-auth-proxy/
-cp systemd/*.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now desktop-commander-bridge.service mcp-auth-proxy.service
+# [Linux (systemd)]
+./systemd/install.sh <マシン名>.<tailnet名>.ts.net
 
 # [macOS (launchd)]
 ./launchd/install.sh <マシン名>.<tailnet名>.ts.net
@@ -63,6 +59,7 @@ curl https://<マシン名>.<tailnet名>.ts.net/healthz
 python3 proxy/flow_test.py http://127.0.0.1:8020   # Windows: python proxy\flow_test.py http://127.0.0.1:8020
 ```
 
+- **アップデート**: `git pull` してから、同じインストーラを同じ引数でもう一度実行するだけです（旧プロセスの停止・`server.py` と常駐設定の更新・ブリッジの `npm update`・再起動・疎通確認まで行います。`npx` を使っていた旧構成からの移行も同じ手順）。詳細は [FOR_HUMANS.md](FOR_HUMANS.md) §9。
 - **既存サービスと相乗りする場合**: 前面プロキシで `/.well-known/`・`/oauth/`・`/mcp` だけを `127.0.0.1:8020` へ転送（nginx 設定例と条件は [FOR_HUMANS.md](FOR_HUMANS.md) ステップ4）。
 - **Gemini 登録と利用**: 「設定」→「パーソナル インテリジェンス」→「アプリ連携」→「カスタムアプリ」で `https://<マシン名>.<tailnet名>.ts.net/mcp` を登録し、`owner_code` で承認。チャットでは **`@アプリ名`** とメンションして使います。
 

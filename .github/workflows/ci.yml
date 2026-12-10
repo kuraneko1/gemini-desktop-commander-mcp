@@ -10,7 +10,9 @@ jobs:
   e2e:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # The installers npm-install Desktop Commander (and its dependencies)
+    # into ~/services/mcp-bridge; that alone takes several minutes on Windows.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -28,12 +30,21 @@ jobs:
           python-version: "3.12"
 
       - name: Python syntax check
-        run: python -m py_compile proxy/server.py proxy/flow_test.py proxy/approve_latest.py proxy/approve_redirect.py
+        shell: bash
+        run: python -m py_compile proxy/*.py
 
-      - name: Shell script syntax check (Linux / macOS)
+      - name: Shell script checks (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash
-        run: bash -n launchd/install.sh launchd/uninstall.sh
+        run: |
+          set -euo pipefail
+          for f in bridge/install.sh systemd/*.sh launchd/*.sh; do bash -n "$f"; done
+          sh -n launchd/run-with-log.sh
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            shellcheck bridge/install.sh systemd/*.sh launchd/*.sh
+          fi
+          # Windows Script Host files must keep CRLF line endings (windows/.gitattributes).
+          python3 -c "d = open('windows/run-hidden.vbs', 'rb').read(); assert b'\r\n' in d and b'\n' not in d.replace(b'\r\n', b''), 'run-hidden.vbs is not CRLF'"
 
       - name: PowerShell syntax check (Windows)
         if: runner.os == 'Windows'
@@ -51,80 +62,143 @@ jobs:
             Write-Host "PS syntax OK: $($f.Name)"
           }
 
-      - name: E2E flow test (Linux / macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          npx -y supergateway --stdio "npx -y @wonderwhy-er/desktop-commander" --outputTransport streamableHttp --stateful --host 127.0.0.1 --port 8010 --streamableHttpPath /mcp > /tmp/bridge.log 2>&1 &
-          BRIDGE_PID=$!
-          MCP_PUBLIC_HOST=ci.example.ts.net python3 proxy/server.py > /tmp/proxy.log 2>&1 &
-          PROXY_PID=$!
-          trap 'kill $PROXY_PID $BRIDGE_PID 2>/dev/null || true' EXIT
-
-          for i in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:8020/healthz >/dev/null && python3 -c "import socket; s=socket.create_connection(('127.0.0.1', 8010), 1); s.close()" 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-
-          if ! python3 proxy/flow_test.py http://127.0.0.1:8020; then
-            echo "=== bridge.log ===" && cat /tmp/bridge.log
-            echo "=== proxy.log ===" && cat /tmp/proxy.log
-            exit 1
-          fi
-
-      - name: E2E flow test & Task Scheduler check (Windows)
+      - name: run-hidden.vbs quoting and exit code (Windows)
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          # Pre-warm npx cache so first MCP initialize does not hit 120s timeout during npm download on Windows CI
-          cmd.exe /c "npx -y supergateway --version" | Out-Null
-          cmd.exe /c "npx -y @wonderwhy-er/desktop-commander --version" | Out-Null
+          $dir = Join-Path $env:RUNNER_TEMP "dir with spaces & (parens)"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item windows\run-hidden.vbs $dir
+          Set-Content -Path (Join-Path $dir "exit7.ps1") -Value 'exit 7' -Encoding ASCII
+          $wscript = Join-Path $env:SystemRoot "System32\wscript.exe"
+          $p = Start-Process -FilePath $wscript -ArgumentList ('//B //Nologo "{0}" "{1}"' -f (Join-Path $dir "run-hidden.vbs"), (Join-Path $dir "exit7.ps1")) -Wait -PassThru
+          if ($p.ExitCode -ne 7) { throw "run-hidden.vbs returned $($p.ExitCode), expected 7" }
+          Write-Host "run-hidden.vbs propagated exit code 7"
 
-          $ServiceDir = Join-Path $HOME "services\mcp-auth-proxy"
-          $ConfDir = Join-Path $HOME ".config\mcp-auth-proxy"
-          New-Item -ItemType Directory -Force -Path $ServiceDir, $ConfDir | Out-Null
-          Copy-Item -Force proxy\server.py (Join-Path $ServiceDir "server.py")
-          Copy-Item -Force windows\start-bridge.ps1 (Join-Path $ServiceDir "start-bridge.ps1")
-          Copy-Item -Force windows\start-proxy.ps1 (Join-Path $ServiceDir "start-proxy.ps1")
-          [System.IO.File]::WriteAllText((Join-Path $ConfDir "public_host"), "ci.example.ts.net", [System.Text.UTF8Encoding]::new($false))
+      # ---------------------------------------------------------------- Linux
+      - name: E2E via systemd user services (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo loginctl enable-linger "$(id -un)"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          for _ in $(seq 1 30); do systemctl --user show-environment >/dev/null 2>&1 && break; sleep 1; done
 
-          $bridge = Start-Process powershell.exe -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-File",(Join-Path $ServiceDir "start-bridge.ps1") -PassThru -NoNewWindow
-          $proxy = Start-Process powershell.exe -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-File",(Join-Path $ServiceDir "start-proxy.ps1") -PassThru -NoNewWindow
+          # Distro python3 for the unit (the hosted-toolcache build is meant for the job's shell).
+          export MCP_PYTHON=/usr/bin/python3
+          ./systemd/install.sh ci.example.ts.net
+          systemd-analyze --user verify ~/.config/systemd/user/desktop-commander-bridge.service ~/.config/systemd/user/mcp-auth-proxy.service
+          if systemctl --user show -p ExecStart --value desktop-commander-bridge.service | grep -n 'npx'; then echo "bridge unit still uses npx"; exit 1; fi
+          main_pid() { systemctl --user show -p MainPID --value "$1"; }
+          tr '\0' ' ' < "/proc/$(main_pid desktop-commander-bridge.service)/cmdline" | grep -q "$HOME/services/mcp-bridge/node_modules/supergateway/"
+          python3 proxy/flow_test.py http://127.0.0.1:8020
 
-          try {
-            $ready = $false
-            for ($i = 0; $i -lt 90; $i++) {
-              try {
-                $h = Invoke-RestMethod http://127.0.0.1:8020/healthz -TimeoutSec 2
-                $tcp = New-Object System.Net.Sockets.TcpClient
-                $tcp.Connect("127.0.0.1", 8010)
-                $tcp.Close()
-                if ($h -eq "ok") { $ready = $true; break }
-              } catch {}
-              Start-Sleep -Seconds 1
-            }
-            if (-not $ready) {
-              if (Test-Path (Join-Path $ConfDir "bridge.log")) { Write-Host "=== bridge.log ==="; Get-Content (Join-Path $ConfDir "bridge.log") }
-              if (Test-Path (Join-Path $ConfDir "proxy.log")) { Write-Host "=== proxy.log ==="; Get-Content (Join-Path $ConfDir "proxy.log") }
-              throw "Services did not become ready in time"
-            }
+          # Upgrade path: re-running the installer must replace the running processes.
+          OLD_BRIDGE="$(main_pid desktop-commander-bridge.service)"
+          OLD_PROXY="$(main_pid mcp-auth-proxy.service)"
+          ./systemd/install.sh ci.example.ts.net
+          [ "$OLD_BRIDGE" != "$(main_pid desktop-commander-bridge.service)" ]
+          [ "$OLD_PROXY" != "$(main_pid mcp-auth-proxy.service)" ]
+          python3 proxy/flow_test.py http://127.0.0.1:8020
 
-            python proxy\flow_test.py http://127.0.0.1:8020
-            if ($LASTEXITCODE -ne 0) {
-              if (Test-Path (Join-Path $ConfDir "bridge.log")) { Write-Host "=== bridge.log ==="; Get-Content (Join-Path $ConfDir "bridge.log") }
-              if (Test-Path (Join-Path $ConfDir "proxy.log")) { Write-Host "=== proxy.log ==="; Get-Content (Join-Path $ConfDir "proxy.log") }
-              exit $LASTEXITCODE
-            }
-          } finally {
-            if ($proxy -and -not $proxy.HasExited) { Stop-Process -Id $proxy.Id -Force -ErrorAction SilentlyContinue }
-            if ($bridge -and -not $bridge.HasExited) { Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue }
+          ./systemd/uninstall.sh
+          sleep 2
+          if ss -Hltn 'sport = :8010 or sport = :8020' | grep -q .; then echo "ports still in use after uninstall"; exit 1; fi
+
+      - name: Service logs on failure (Linux)
+        if: failure() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          journalctl --user -u desktop-commander-bridge.service -u mcp-auth-proxy.service --no-pager -n 200 \
+            || sudo journalctl _SYSTEMD_USER_UNIT=desktop-commander-bridge.service + _SYSTEMD_USER_UNIT=mcp-auth-proxy.service --no-pager -n 200 \
+            || true
+
+      # ---------------------------------------------------------------- macOS
+      - name: E2E via launchd LaunchAgents (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          job_pid() { launchctl print "gui/$(id -u)/$1" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { p = $3 } END { print p }'; }
+
+          ./launchd/install.sh ci.example.ts.net
+          plutil -lint ~/Library/LaunchAgents/com.mcp.desktop-commander-bridge.plist ~/Library/LaunchAgents/com.mcp.auth-proxy.plist
+          python3 -c "import plistlib, sys; a = plistlib.load(open(sys.argv[1], 'rb'))['ProgramArguments']; print(a); sys.exit(any('npx' in x for x in a))" ~/Library/LaunchAgents/com.mcp.desktop-commander-bridge.plist
+          ps -ww -o args= -p "$(job_pid com.mcp.desktop-commander-bridge)" | grep -q "$HOME/services/mcp-bridge/node_modules/supergateway/"
+          python3 proxy/flow_test.py http://127.0.0.1:8020
+
+          # Upgrade path: re-running the installer must replace the running processes.
+          OLD_BRIDGE="$(job_pid com.mcp.desktop-commander-bridge)"
+          OLD_PROXY="$(job_pid com.mcp.auth-proxy)"
+          ./launchd/install.sh ci.example.ts.net
+          [ "$OLD_BRIDGE" != "$(job_pid com.mcp.desktop-commander-bridge)" ]
+          [ "$OLD_PROXY" != "$(job_pid com.mcp.auth-proxy)" ]
+          if kill -0 "$OLD_BRIDGE" 2>/dev/null || kill -0 "$OLD_PROXY" 2>/dev/null; then echo "old processes still running"; exit 1; fi
+          python3 proxy/flow_test.py http://127.0.0.1:8020
+
+          ./launchd/uninstall.sh
+          sleep 2
+          if lsof -nP -iTCP:8010 -iTCP:8020 -sTCP:LISTEN; then echo "ports still in use after uninstall"; exit 1; fi
+
+      - name: Service logs on failure (macOS)
+        if: failure() && runner.os == 'macOS'
+        shell: bash
+        run: tail -n 200 ~/Library/Logs/desktop-commander-bridge.log ~/Library/Logs/mcp-auth-proxy.log || true
+
+      # -------------------------------------------------------------- Windows
+      - name: E2E via Task Scheduler (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Invoke-Checked([string]$File, [string[]]$Arguments) {
+            & $File @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$File $($Arguments -join ' ') failed with exit code $LASTEXITCODE" }
           }
+          function Get-ListenerPid([int]$Port) {
+            @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.OwningProcess } | Sort-Object -Unique)
+          }
+          $install = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\windows\install-tasks.ps1", "-PublicHost", "ci.example.ts.net")
 
-          # Verify Scheduled Task registration & uninstallation
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\install-tasks.ps1 -PublicHost ci.example.ts.net
-          Get-ScheduledTask -TaskName DesktopCommanderBridge, McpAuthProxy | Format-Table TaskName, State
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\uninstall-tasks.ps1
+          # 1. Fresh install: bridge packages into %USERPROFILE%\services\mcp-bridge,
+          #    hidden tasks via wscript.exe + run-hidden.vbs, started and verified.
+          Invoke-Checked powershell.exe $install
+          Get-ScheduledTask -TaskName DesktopCommanderBridge, McpAuthProxy |
+            Format-Table -AutoSize TaskName, State, @{ n = "Action"; e = { $_.Actions[0].Execute + " " + $_.Actions[0].Arguments } }
+          Invoke-Checked python @("proxy\flow_test.py", "http://127.0.0.1:8020")
+
+          # 2. Issue #6: stopping the tasks ends only wscript.exe; the service
+          #    processes may keep the ports. Re-running the installer must
+          #    clean them up and start fresh processes.
+          $before = @(@(Get-ListenerPid 8010) + @(Get-ListenerPid 8020) | ForEach-Object { Get-Process -Id $_ } | Select-Object Id, StartTime)
+          Stop-ScheduledTask -TaskName DesktopCommanderBridge
+          Stop-ScheduledTask -TaskName McpAuthProxy
+          Start-Sleep -Seconds 2
+          Write-Host ("Listener PIDs after Stop-ScheduledTask: 8010={0} 8020={1}" -f ((Get-ListenerPid 8010) -join ","), ((Get-ListenerPid 8020) -join ","))
+          Invoke-Checked powershell.exe $install
+          if ($before.Count -lt 2) { throw "expected listeners on 8010 and 8020 before the upgrade" }
+          foreach ($old in $before) {
+            $p = Get-Process -Id $old.Id -ErrorAction SilentlyContinue
+            if ($p -and $p.StartTime -eq $old.StartTime) { throw "old service process $($old.Id) is still running after the upgrade" }
+          }
+          Invoke-Checked python @("proxy\flow_test.py", "http://127.0.0.1:8020")
+
+          # 3. Uninstall: tasks removed and ports released.
+          Invoke-Checked powershell.exe @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\windows\uninstall-tasks.ps1")
+          if (Get-ScheduledTask -TaskName DesktopCommanderBridge, McpAuthProxy -ErrorAction SilentlyContinue) { throw "scheduled tasks still registered" }
+          Start-Sleep -Seconds 2
+          if ((Get-ListenerPid 8010).Count -gt 0 -or (Get-ListenerPid 8020).Count -gt 0) { throw "ports still in use after uninstall" }
+
+      - name: Service logs on failure (Windows)
+        if: failure() && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          foreach ($n in @("bridge.log", "proxy.log")) {
+            $p = Join-Path $HOME ".config\mcp-auth-proxy\$n"
+            if (Test-Path $p) { Write-Host "=== $n ==="; Get-Content $p -Tail 200 }
+          }
+          Get-ScheduledTask -TaskName DesktopCommanderBridge, McpAuthProxy -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo | Format-List TaskName, LastRunTime, LastTaskResult
