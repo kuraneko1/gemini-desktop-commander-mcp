@@ -5,15 +5,21 @@ Wants=desktop-commander-bridge.service
 
 [Service]
 Type=simple
-# Copy server.py to ~/services/mcp-auth-proxy/server.py (or adjust the path).
-ExecStart=/usr/bin/python3 %h/services/mcp-auth-proxy/server.py
+# Recommended: run systemd/install.sh <public-host>, which copies server.py to
+# ~/services/mcp-auth-proxy/ and renders this file (absolute python3 path,
+# MCP_PUBLIC_HOST). For a manual install, copy server.py there and edit
+# MCP_PUBLIC_HOST below.
+# Keep your own extra settings (e.g. MCP_TRUSTED_REDIRECT_HOSTS) in a drop-in
+# (`systemctl --user edit mcp-auth-proxy.service`): re-running the installer
+# rewrites this file but never touches drop-ins.
+ExecStart=/usr/bin/python3 "%h/services/mcp-auth-proxy/server.py"
 Environment=PYTHONUNBUFFERED=1
 Environment=MCP_PROXY_PORT=8020
 Environment=MCP_UPSTREAM_PORT=8010
-Environment=MCP_PROXY_CONF=%h/.config/mcp-auth-proxy
+Environment="MCP_PROXY_CONF=%h/.config/mcp-auth-proxy"
 # Your public hostname (no scheme). The MCP URL becomes https://<host>/mcp
 Environment=MCP_PUBLIC_HOST=mcp.example.com
-Restart=on-failure
+Restart=always
 RestartSec=3
 
 [Install]

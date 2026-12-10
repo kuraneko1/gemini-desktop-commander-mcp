@@ -5,3 +5,7 @@ cookie_secret
 store.json
 *.local
 __pycache__/
+# bridge/package.json is installed into ~/services/mcp-bridge by the installers;
+# a stray `npm install` inside the repo must not leave artifacts to commit.
+node_modules/
+bridge/package-lock.json

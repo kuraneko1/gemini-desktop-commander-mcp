@@ -1,0 +1,3 @@
+# Windows Script Host files: always check out with CRLF line endings
+# (also in GitHub's ZIP download).
+*.vbs text eol=crlf
