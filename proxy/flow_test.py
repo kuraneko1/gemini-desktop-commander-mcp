@@ -479,6 +479,24 @@ def main():
     assert st == 400, f"non-ASCII redirect_uri registration -> {st}"
     print("20. non-ASCII redirect_uri rejected at registration")
 
+    # 21) The proxy closes the connection after every SSE response, so it must
+    #     say so (Connection: close); otherwise a keep-alive client sends its
+    #     next POST on a socket that is already closed (broken pipe).
+    rpc = json.dumps({"jsonrpc": "2.0", "id": 21, "method": "tools/list",
+                      "params": {}}).encode()
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in auth.items()).encode("latin-1")
+    hdr += f"Content-Length: {len(rpc)}\r\n".encode("ascii")
+    res = raw_exchange(raw_request("POST", "/mcp", hdr, rpc), max_responses=1,
+                       timeout=120)
+    assert res and res[0][0] == 200, f"tools/list (raw) -> {res[:1]}"
+    st, h, _ = res[0]
+    if "text/event-stream" in h.get("content-type", "").lower():
+        assert h.get("connection", "").lower() == "close", \
+            f"SSE response closes the connection without Connection: close: {h}"
+        print("21. SSE response announces Connection: close")
+    else:
+        print("21. JSON response (no SSE): connection reuse not affected")
+
     print("ALL PASS")
 
 

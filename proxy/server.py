@@ -1302,6 +1302,12 @@ class Handler(BaseHTTPRequestHandler):
                 if is_sse:
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("X-Accel-Buffering", "no")
+            if is_sse and not no_body:
+                # The connection is always closed after an SSE response (see
+                # below). Announce it up front (end_headers adds
+                # "Connection: close") so the client does not send its next
+                # request on a socket we are about to close (RFC 9112 9.6).
+                self.close_connection = True
             self.end_headers()
             self.wfile.flush()
 
