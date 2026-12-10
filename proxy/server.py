@@ -90,6 +90,8 @@ DCR_WINDOW = int(os.environ.get("MCP_DCR_WINDOW", "3600"))
 DCR_MAX_PER_WINDOW = int(os.environ.get("MCP_DCR_MAX_PER_WINDOW", "30"))
 DCR_MAX_CLIENTS = int(os.environ.get("MCP_DCR_MAX_CLIENTS", "200"))
 CLIENT_SOCKET_TIMEOUT = float(os.environ.get("MCP_CLIENT_TIMEOUT", "30"))
+UPSTREAM_TIMEOUT = float(os.environ.get("MCP_UPSTREAM_TIMEOUT", "120"))
+STREAM_TIMEOUT = float(os.environ.get("MCP_STREAM_TIMEOUT", "0"))  # 0 = no timeout for SSE
 
 _HEX_CHUNK_RE = re.compile(rb"^[0-9a-fA-F]{1,8}$")
 _rate_lock = threading.Lock()
@@ -371,24 +373,33 @@ def _send_json(handler, status, obj, extra_headers=None):
     for k, v in (extra_headers or {}).items():
         handler.send_header(k, v)
     handler.end_headers()
-    handler.wfile.write(body)
+    if handler.command != "HEAD":
+        handler.wfile.write(body)
+        handler.wfile.flush()
 
 
 def _cors(handler):
     handler.send_header("Access-Control-Allow-Origin", "*")
-    handler.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    handler.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS")
     handler.send_header("Access-Control-Allow-Headers",
-                        "Content-Type, Authorization, Accept, Mcp-Session-Id")
+                        "Content-Type, Authorization, Accept, Mcp-Session-Id, Last-Event-ID")
+    handler.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MCPAuthProxy/1.2"
+    protocol_version = "HTTP/1.1"
+    server_version = "MCPAuthProxy/1.3"
     sys_version = ""
 
     def setup(self):
         super().setup()
         if CLIENT_SOCKET_TIMEOUT > 0:
             self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
+
+    def handle_one_request(self):
+        if CLIENT_SOCKET_TIMEOUT > 0:
+            self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
+        super().handle_one_request()
 
     def log_message(self, format, *args):
         # Never log Authorization headers / tokens or raw newlines.
@@ -477,6 +488,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_HEAD(self):
+        self._route()
+
     def do_GET(self):
         self._route()
 
@@ -502,7 +516,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
+                self.wfile.flush()
         elif path == "/.well-known/oauth-protected-resource":
             _send_json(self, 200, {
                 "resource": RESOURCE_URL,
@@ -880,35 +896,89 @@ class Handler(BaseHTTPRequestHandler):
                           f"{PUBLIC_BASE}/.well-known/oauth-authorization-server"},
             }, {"WWW-Authenticate": 'Bearer resource_metadata="'
                f'{PUBLIC_BASE}/.well-known/oauth-protected-resource"'})
-        body = self._body()
+        body = b"" if self.command == "HEAD" else self._body()
         if body is None:
             return _send_json(self, 400, {"error": "invalid_request"})
         fwd = {k: v for k, v in self.headers.items()
                if k.lower() not in HOP_BY_HOP and k.lower() != "cookie"}
         fwd["Connection"] = "close"
+        up_timeout = UPSTREAM_TIMEOUT if UPSTREAM_TIMEOUT > 0 else None
+        st_timeout = STREAM_TIMEOUT if STREAM_TIMEOUT > 0 else None
+        # Relax client socket timeout while waiting on upstream / streaming SSE.
+        self.connection.settimeout(st_timeout if self.command == "GET" else up_timeout)
         try:
-            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=120)
+            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=up_timeout)
             conn.request(self.command, "/mcp", body=body, headers=fwd)
             resp = conn.getresponse()
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:
             print(f"{self.address_string()} upstream error: {e}")
             return _send_json(self, 502, {"error": "upstream unavailable"})
         try:
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            is_sse = "text/event-stream" in ctype
+            no_body = (self.command == "HEAD" or resp.status in (204, 304)
+                       or (100 <= resp.status < 200))
+            raw_cl = resp.getheader("Content-Length")
+            valid_cl = raw_cl is not None and raw_cl.strip().isascii() and raw_cl.strip().isdigit()
+            use_cl = (not no_body and not is_sse and valid_cl and not resp.chunked)
+            use_chunked = (not no_body and not use_cl)
+
+            if is_sse or self.command == "GET":
+                if conn.sock is not None:
+                    conn.sock.settimeout(st_timeout)
+                self.connection.settimeout(st_timeout)
+
             self.send_response(resp.status)
             for k, v in resp.getheaders():
                 if k.lower() in HOP_BY_HOP:
                     continue
                 self.send_header(k, v)
-            self.send_header("Connection", "close")
+            if no_body:
+                if self.command == "HEAD" and valid_cl:
+                    self.send_header("Content-Length", raw_cl.strip())
+                elif resp.status not in (204, 304) and not (100 <= resp.status < 200):
+                    self.send_header("Content-Length", "0")
+            elif use_cl:
+                self.send_header("Content-Length", raw_cl.strip())
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+                if is_sse:
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                try:
-                    self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
-                    break
+            self.wfile.flush()
+
+            if not no_body:
+                stream_ok = True
+                while True:
+                    try:
+                        # read1() returns immediately when upstream bytes arrive
+                        # instead of blocking until 64 KiB fills (critical for SSE).
+                        chunk = resp.read1(8192)
+                    except (TimeoutError, http.client.HTTPException, OSError):
+                        stream_ok = False
+                        break
+                    if not chunk:
+                        break
+                    try:
+                        if use_chunked:
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                            self.wfile.write(chunk)
+                            self.wfile.write(b"\r\n")
+                        else:
+                            self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                        stream_ok = False
+                        break
+                if use_chunked and stream_ok:
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                        stream_ok = False
+                if not stream_ok or is_sse:
+                    self.close_connection = True
         finally:
             conn.close()
 

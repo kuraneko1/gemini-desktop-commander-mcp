@@ -50,8 +50,9 @@ Gemini に限らず RFC 9728 準拠のクライアントは、MCP サーバー�
 ## /mcp プロキシ
 
 - Bearer 検証: 発行済みアクセストークン、または `master_bearer`（スクリプト用）
-- 未認証時は 401 と `WWW-Authenticate: Bearer resource_metadata="..."` を返し、クライアントを発見フローへ誘導する
-- リクエスト/レスポンスはストリーミング転送（SSE 対応）。上流は supergateway の `/mcp` 固定
+- 未認証時は 401 と `WWW-Authenticate: Bearer resource_metadata="..."` を返し、クライアントを発見フローへ誘導する（`HEAD /mcp` の接続プローブにも 501 ではなく 401 で応答）
+- HTTP/1.1 でリクエスト/レスポンスを転送し、SSE（`text/event-stream`）は `read1()` + `Transfer-Encoding: chunked` + 即時 `flush()` でバッファリングせずリアルタイム転送する。上流は supergateway の `/mcp` 固定
+- タイムアウト: 通常リクエストは `MCP_UPSTREAM_TIMEOUT`（既定 120秒）、SSE ストリーム（`GET /mcp` / `text/event-stream`）は `MCP_STREAM_TIMEOUT`（既定 0 = 無制限）を適用し、長寿命ストリームが 120秒で強制切断されないようにしている
 - ログには認可コードやトークンを出さない（authorize / token / mcp の行は秘匿パターンをマスク）
 
 ## セキュリティモデル

@@ -252,6 +252,33 @@ def main():
     assert st == 401, f"non-ASCII bearer -> {st} (expected 401)"
     print("12. non-ASCII owner_code / bearer rejected cleanly")
 
+    # 9) HEAD probes must not return 501 Not Implemented.
+    st, _, body = req("HEAD", BASE + "/healthz")
+    assert st == 200 and body == "", f"HEAD /healthz -> {st}"
+    st, hdrs, body = req("HEAD", BASE + "/mcp")
+    assert st == 401 and body == "" and "WWW-Authenticate" in hdrs, \
+        f"HEAD /mcp unauth -> {st}"
+    print("13. HEAD /healthz (200) and unauth HEAD /mcp (401) ok")
+
+    # 10) Stateful SSE stream (GET /mcp) opens without buffering/hanging.
+    if sess:
+        import http.client
+        u = urllib.parse.urlsplit(BASE)
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=10)
+        try:
+            conn.request("GET", "/mcp", headers={
+                "Authorization": f"Bearer {at}",
+                "Accept": "text/event-stream",
+                "Mcp-Session-Id": sess,
+            })
+            resp = conn.getresponse()
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            assert resp.status == 200 and "text/event-stream" in ctype, \
+                f"GET /mcp SSE -> {resp.status} ({ctype})"
+            print("14. stateful GET /mcp SSE stream opened (200 text/event-stream)")
+        finally:
+            conn.close()
+
     print("ALL PASS")
 
 
